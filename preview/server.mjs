@@ -21,7 +21,7 @@ import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = fileURLToPath(new URL(".", import.meta.url));
+const here = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const root = resolve(here, "..");
 const port = Number(process.env.PORT ?? 57998);
 const host = "127.0.0.1";
@@ -51,7 +51,13 @@ const routes = new Map([
 function resolveTarget(pathname) {
   if (routes.has(pathname)) return routes.get(pathname);
   // 只允许 preview/ 目录下的静态文件，防止路径穿越。
-  const relative = normalize(decodeURIComponent(pathname)).replace(/^([/\\])+/, "");
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  const relative = normalize(decoded).replace(/^([/\\])+/, "");
   const candidate = resolve(here, relative);
   if (candidate !== here && !candidate.startsWith(here + sep)) return null;
   return candidate;

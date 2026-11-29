@@ -18,6 +18,7 @@ import {
   notificationScript,
   parseNotifications,
   parseState,
+  pruneTimestampMap,
   requestAdmission,
   routeOf,
   taskEntryKey,
@@ -470,4 +471,17 @@ test("coalesceTaskTitles：窗口内同标题的后台运行收成一条", () =>
     5_000,
   );
   assert.equal(far.length, 2, "窗口外不合并");
+});
+
+test("pruneTimestampMap：清理过期条目并按上限淘汰最早记录", () => {
+  const map = new Map([
+    ["old-1", 1000],
+    ["old-2", 2000],
+    ["fresh-1", 4500],
+    ["fresh-2", 4800],
+    ["fresh-3", 4900],
+  ]);
+  const removed = pruneTimestampMap(map, 5000, 2000, 2);
+  assert.equal(removed, 3, "应删掉 2 条过期项与 1 条超限最早项");
+  assert.deepEqual([...map.keys()], ["fresh-2", "fresh-3"]);
 });

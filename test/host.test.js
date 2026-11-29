@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { LIMITS } from "../lib/core.js";
 import { apply } from "../lib/index.js";
 
 /**
@@ -961,4 +963,81 @@ test("通知快照持久化，重启后仍在", async () => {
   const second = createHarness({ home });
   const state = (await second.call()).json;
   assert.ok(state.notifications.some((item) => item.id === "plugin:persist:1"), "重启后应恢复通知");
+});
+
+test("POST /publish 受滑动窗口限流保护，超出上限返回 429", async () => {
+  const harness = createHarness();
+  for (let i = 0; i < LIMITS.publishMaxPerWindow; i += 1) {
+    const res = await harness.call({
+      method: "POST",
+      url: "/task-notifier/api/publish",
+      headers: JSON_HEADERS,
+      body: { id: `plugin:flood:${i}`, source: "plugin", title: `Msg ${i}` },
+    });
+    assert.equal(res.status, 200, `第 ${i + 1} 条应在窗口限额内`);
+  }
+  const blocked = await harness.call({
+    method: "POST",
+    url: "/task-notifier/api/publish",
+    headers: JSON_HEADERS,
+    body: { id: "plugin:flood:over", source: "plugin", title: "Too many" },
+  });
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.json.error, "rate-limited");
+});
+
+test("GET /wait 客户端断开时立刻释放并发槽位且不写已销毁响应", async () => {
+  const harness = createHarness();
+  const state = (await harness.call({ url: "/task-notifier/api/state" })).json;
+  const currentRev = state.rev;
+
+  const openWait = () => {
+    const req = new EventEmitter();
+    req.method = "GET";
+    req.url = `/task-notifier/api/wait?rev=${currentRev}`;
+    req.headers = {};
+    let wrote = false;
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {
+        wrote = true;
+      },
+      end() {
+        wrote = true;
+        res.writableEnded = true;
+      },
+    };
+    const promise = harness.registrations[0].handler(req, res);
+    return { req, res, promise, wrote: () => wrote };
+  };
+
+  // 占满全部并发槽位
+  const slots = [];
+  for (let i = 0; i < LIMITS.maxConcurrentWaits; i += 1) {
+    slots.push(openWait());
+  }
+
+  // 再开一个应被 429 拒绝
+  const overflow = await harness.call({ method: "GET", url: `/task-notifier/api/wait?rev=${currentRev}` });
+  assert.equal(overflow.status, 429);
+  assert.equal(overflow.json.error, "too-many-waits");
+
+  // 模拟一个客户端断开：应立刻结算、不写响应并释放槽位
+  const dropped = slots.pop();
+  dropped.res.destroyed = true;
+  dropped.req.emit("close");
+  await dropped.promise;
+  assert.equal(dropped.wrote(), false, "已销毁的响应不应再写入");
+
+  // 槽位已释放，新请求（rev=0 立刻返回）可以进入并成功返回 200
+  const replacement = await harness.call({ method: "GET", url: "/task-notifier/api/wait?rev=0" });
+  assert.equal(replacement.status, 200);
+
+  // 清理其余挂起槽位
+  for (const slot of slots) {
+    slot.res.destroyed = true;
+    slot.req.emit("close");
+  }
+  await Promise.all(slots.map((slot) => slot.promise));
 });
